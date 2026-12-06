@@ -60,10 +60,12 @@ def save_hotkey(path, hotkey):
     save_preferences(path, hotkey, load_preferences(path)[1])
 
 
-def save_preferences(path, hotkey, theme, *, auto_translate=None):
+def save_preferences(path, hotkey, theme, *, auto_translate=None, update_notifications=None):
     changes = {**asdict(hotkey), 'theme': theme}
     if auto_translate is not None:
         changes['auto_translate'] = auto_translate
+    if update_notifications is not None:
+        changes['update_notifications'] = update_notifications
     save_settings(path, changes)
 
 

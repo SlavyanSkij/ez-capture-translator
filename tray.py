@@ -5,6 +5,7 @@ from ctypes import wintypes
 USER32 = ctypes.WinDLL('user32', use_last_error=True)
 SHELL32 = ctypes.WinDLL('shell32', use_last_error=True)
 OPEN, EXIT = 1, 2
+NOTIFICATION_CLICK = 0x0405
 
 
 class IconData(ctypes.Structure):
@@ -65,6 +66,13 @@ class TrayIcon:
         if self.icon:
             USER32.DestroyIcon(self.icon)
             self.icon = None
+
+    def notify(self, title, text):
+        if not self.active:
+            return False
+        message = IconData(cbSize=ctypes.sizeof(IconData), hWnd=self.data.hWnd, uID=self.data.uID,
+                           uFlags=0x10, szInfo=text, szInfoTitle=title, dwInfoFlags=0x91)
+        return bool(SHELL32.Shell_NotifyIconW(1, ctypes.byref(message)))
 
     def choose_menu(self):
         menu = USER32.CreatePopupMenu()

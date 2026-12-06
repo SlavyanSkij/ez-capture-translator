@@ -8,6 +8,7 @@ from threading import Event, Thread
 from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import webbrowser
 
 from PIL import Image, ImageDraw, ImageGrab, ImageTk
 
@@ -20,7 +21,8 @@ from hotkeys import (ALT, CTRL, SHIFT, DEFAULT_HOTKEY, Hotkey, load_preferences,
 from languages import AUTO, TRANSLATION_LANGUAGES, detect_language, resolve_target
 from model_download import MODEL_BYTES, download_model, find_model
 from release_notes import RELEASES, VERSION
-from tray import EXIT, OPEN, TrayIcon
+from tray import EXIT, NOTIFICATION_CLICK, OPEN, TrayIcon
+from update_check import CHECK_INTERVAL_MS, check_for_update, release_url
 
 
 ROOT = Path(__file__).resolve().parent
@@ -143,6 +145,12 @@ class ScreenTranslator:
         self.notes_window = None
         self.notes_outside_click = None
         self.notes_unread = settings.get('seen_version') != VERSION
+        self.update_notifications = settings.get('update_notifications') is not False
+        self.seen_update = settings.get('seen_online_update')
+        self.announced_update = settings.get('announced_online_update')
+        self.available_update = None
+        self.update_job = None
+        self.update_generation = 0
         self.auto_translate = settings.get('auto_translate') is not False
         self.auto_job = None
         self.typed_request = None
@@ -184,6 +192,8 @@ class ScreenTranslator:
         else:
             self.status.set(self.hotkey_error(self.shortcut, hotkey_error))
         self.poll_job = window.after(25, self.poll)
+        if self.update_notifications:
+            self.update_job = window.after(3000, self.start_update_check)
         if start_in_tray:
             self.register_startup_tray_icon()
         if self.needs_model:
@@ -306,10 +316,14 @@ class ScreenTranslator:
         ttk.Button(body, text='Копировать перевод', command=self.copy).grid(row=4, column=2, sticky='e', pady=(12, 0))
         footer = ttk.Frame(body)
         footer.grid(row=5, column=0, columnspan=3, sticky='ew', pady=(8, 0))
-        self.notes_button = ttk.Button(footer, text='История обновлений', compound='image',
+        controls = ttk.Frame(footer)
+        controls.pack(side='right')
+        self.notes_button = ttk.Button(controls, text='История обновлений', compound='image',
                                        style='Icon.TButton', command=self.open_release_notes)
         self.notes_button.pack(side='right')
-        ttk.Label(footer, textvariable=self.status, wraplength=500).pack(side='left', fill='x', expand=True)
+        self.update_button = ttk.Button(controls, style='Icon.TButton', command=self.show_update_offer)
+        self.status_label = ttk.Label(footer, textvariable=self.status, wraplength=500)
+        self.status_label.pack(side='left', fill='x', expand=True)
 
     def update_bell(self):
         palette = PALETTES[self.theme]
@@ -320,11 +334,73 @@ class ScreenTranslator:
         draw.line(((19, 30), (19, 43), (11, 54), (59, 54), (51, 43), (51, 30)),
                   fill=color, width=5, joint='curve')
         draw.arc((28, 51, 42, 66), 0, 180, fill=color, width=5)
-        if self.notes_unread:
+        if self.notes_unread or self.update_unread():
             draw.ellipse((48, 4, 69, 25), fill='#e94b60', outline=palette['control'], width=3)
         size = round(24 * float(self.window.tk.call('tk', 'scaling')) / (4 / 3))
         self.bell_image = ImageTk.PhotoImage(icon.resize((size, size), Image.Resampling.LANCZOS))
         self.notes_button.configure(image=self.bell_image)
+
+    def update_unread(self):
+        return (self.update_notifications and self.available_update is not None
+                and self.available_update != self.seen_update)
+
+    def sync_update_controls(self):
+        version = self.available_update if self.update_notifications else None
+        unread = self.update_unread()
+        if unread:
+            self.update_button.configure(text=f'Доступно обновление {version}')
+            self.update_button.pack(side='right', padx=(0, 6))
+        else:
+            self.update_button.pack_forget()
+        self.status_label.configure(wraplength=360 if unread else 500)
+        if self.notes_window is not None:
+            if version:
+                self.release_button.configure(text=f'Обновление {version} · Открыть GitHub')
+                self.release_button.pack(fill='x', pady=(0, 5), before=self.notes_text.master)
+            else:
+                self.release_button.pack_forget()
+        self.update_bell()
+
+    def start_update_check(self):
+        self.update_job = None
+        if self.update_notifications:
+            Thread(target=self.fetch_update, args=(self.update_generation,), daemon=True).start()
+            self.update_job = self.window.after(CHECK_INTERVAL_MS, self.start_update_check)
+
+    def fetch_update(self, generation):
+        self.messages.put(('online-update', (generation, check_for_update(VERSION))))
+
+    def set_update_notifications(self, enabled):
+        self.update_notifications = enabled
+        self.update_generation += 1
+        if self.update_job is not None:
+            self.window.after_cancel(self.update_job)
+            self.update_job = None
+        if enabled:
+            self.update_job = self.window.after(300, self.start_update_check)
+        self.sync_update_controls()
+
+    def receive_update(self, generation, version):
+        if not self.update_notifications or generation != self.update_generation or version is None:
+            return
+        self.available_update = version
+        if (self.update_unread() and self.window.state() in ('withdrawn', 'iconic')
+                and version != self.announced_update
+                and self.tray.notify(APP_NAME, f'Доступна версия {version}. Нажми, чтобы посмотреть обновление.')):
+            self.announced_update = version
+            try:
+                save_settings(self.settings_path, {'announced_online_update': version})
+            except OSError:
+                pass
+        self.sync_update_controls()
+
+    def show_update_offer(self):
+        if self.update_notifications and self.available_update and self.notes_window is None:
+            self.open_release_notes()
+
+    def open_update_release(self):
+        if self.update_notifications and (url := release_url(self.available_update)):
+            webbrowser.open(url)
 
     def open_release_notes(self):
         if self.notes_window is not None:
@@ -340,6 +416,7 @@ class ScreenTranslator:
         self.notes_close_button = ttk.Button(header, text='×', style='NotesClose.TButton', width=2,
                                              command=self.close_release_notes)
         self.notes_close_button.pack(side='right')
+        self.release_button = ttk.Button(frame, style='Icon.TButton', command=self.open_update_release)
         content = ttk.Frame(frame)
         content.pack(fill='both', expand=True)
         scroll = ttk.Scrollbar(content)
@@ -356,14 +433,21 @@ class ScreenTranslator:
             self.notes_text.insert('end', f'{changes}\n')
         self.notes_text.configure(state='disabled')
 
+        seen = {}
         if self.notes_unread:
+            seen['seen_version'] = VERSION
+        if self.update_unread():
+            seen['seen_online_update'] = self.available_update
+        if seen:
             try:
-                save_settings(self.settings_path, {'seen_version': VERSION})
+                save_settings(self.settings_path, seen)
             except OSError as error:
                 self.status.set(f'Не удалось сохранить отметку о просмотре. {error}')
             else:
                 self.notes_unread = False
+                self.seen_update = seen.get('seen_online_update', self.seen_update)
         self.apply_theme()
+        self.sync_update_controls()
         self.layout_release_notes()
         self.window.update_idletasks()
         self.notes_outside_click = OutsideClick(self.handle, panel.winfo_id(), self.notes_button.winfo_id())
@@ -371,7 +455,8 @@ class ScreenTranslator:
     def layout_release_notes(self, event=None):
         panel = self.notes_window
         if panel is None or (event is not None and
-                             event.widget not in (self.window, self.notes_button, self.notes_button.master)):
+                             event.widget not in (self.window, self.notes_button, self.notes_button.master,
+                                                  self.notes_button.master.master)):
             return
         button = self.notes_button
         right = button.winfo_rootx() - self.window.winfo_rootx() + button.winfo_width()
@@ -483,20 +568,21 @@ class ScreenTranslator:
             return f'{shortcut.label} уже используется. Выбери другое сочетание.'
         return f'Не удалось назначить {shortcut.label}. Попробуй другое сочетание.'
 
-    def apply_preferences(self, shortcut, theme, auto_translate=None):
+    def apply_preferences(self, shortcut, theme, auto_translate=None, update_notifications=None):
         if shortcut == STANDARD_COPY:
             raise ValueError('Ctrl+C используется для копирования. Для захвата выбери другое сочетание.')
-        if (shortcut == self.shortcut and theme == self.theme and self.hotkey
-                and (auto_translate is None or auto_translate == self.auto_translate)):
+        changing_options = (auto_translate not in (None, self.auto_translate)
+                            or update_notifications not in (None, self.update_notifications))
+        if shortcut == self.shortcut and theme == self.theme and self.hotkey and not changing_options:
             return
         identifier = None
-        if shortcut != self.shortcut or (not self.hotkey and theme == self.theme
-                                         and auto_translate in (None, self.auto_translate)):
+        if shortcut != self.shortcut or (not self.hotkey and theme == self.theme and not changing_options):
             identifier = 3 - self.hotkey_id if self.hotkey else self.hotkey_id
             if not self.register_hotkey(identifier, shortcut):
                 raise ValueError(self.hotkey_error(shortcut, ctypes.get_last_error()))
         try:
-            save_preferences(self.settings_path, shortcut, theme, auto_translate=auto_translate)
+            save_preferences(self.settings_path, shortcut, theme, auto_translate=auto_translate,
+                             update_notifications=update_notifications)
         except OSError as error:
             if identifier is not None:
                 USER32.UnregisterHotKey(self.handle, identifier)
@@ -512,6 +598,8 @@ class ScreenTranslator:
         if auto_translate is not None and auto_translate != self.auto_translate:
             self.auto_translate = auto_translate
             self.schedule_auto_translation()
+        if update_notifications is not None and update_notifications != self.update_notifications:
+            self.set_update_notifications(update_notifications)
 
     def open_settings(self):
         if self.settings_window is not None:
@@ -541,7 +629,10 @@ class ScreenTranslator:
         ttk.Radiobutton(themes, text='Тёмная', variable=theme, value='dark').pack(side='left')
         auto_translate = tk.BooleanVar(value=self.auto_translate)
         ttk.Checkbutton(frame, text='Переводить через секунду после ввода',
-                        variable=auto_translate).pack(anchor='w', pady=(0, 16))
+                        variable=auto_translate).pack(anchor='w', pady=(0, 6))
+        update_notifications = tk.BooleanVar(value=self.update_notifications)
+        ttk.Checkbutton(frame, text='Уведомлять об обновлениях',
+                        variable=update_notifications).pack(anchor='w', pady=(0, 16))
 
         def choose(shortcut):
             nonlocal candidate
@@ -571,7 +662,7 @@ class ScreenTranslator:
 
         def apply():
             try:
-                self.apply_preferences(candidate, theme.get(), auto_translate.get())
+                self.apply_preferences(candidate, theme.get(), auto_translate.get(), update_notifications.get())
             except ValueError as error:
                 feedback.set(str(error))
             else:
@@ -601,6 +692,8 @@ class ScreenTranslator:
             event = lparam & 0xFFFF
             if event in (0x0202, 0x0400, 0x0401):
                 self.messages.put(('tray-open', None))
+            elif event == NOTIFICATION_CLICK:
+                self.messages.put(('tray-update', None))
             elif event in (0x007B, 0x0205):
                 self.messages.put(('tray-menu', None))
             return 0
@@ -629,6 +722,12 @@ class ScreenTranslator:
                     self.read_copied_text(*value, deadline=monotonic() + 0.65)
             elif kind == 'tray-open':
                 self.restore_from_tray()
+            elif kind == 'online-update':
+                self.receive_update(*value)
+            elif kind == 'tray-update':
+                if self.update_notifications and self.available_update:
+                    self.restore_from_tray()
+                    self.show_update_offer()
             elif kind == 'tray-menu':
                 action = self.tray.choose_menu()
                 if action == EXIT:
@@ -1026,6 +1125,8 @@ class ScreenTranslator:
 
     def close(self):
         self.window.after_cancel(self.poll_job)
+        if self.update_job is not None:
+            self.window.after_cancel(self.update_job)
         self.close_release_notes()
         self.cancel_auto_translation()
         if self.tray_retry_job is not None:
