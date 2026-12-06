@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.gguf
+*.onnx
+*.zip
+*.exe
+settings.json
+python/
+runner/
+.env

@@ -1,0 +1,5 @@
+Index-Translate-9B by Index Team, Bilibili. Distributed under the Apache License, Version 2.0.
+The model file is the Q6_K GGUF released by Index Team.
+
+Model: https://huggingface.co/IndexTeam/Index-Translate-9B
+GGUF: https://huggingface.co/IndexTeam/Index-Translate-9B-GGUF
