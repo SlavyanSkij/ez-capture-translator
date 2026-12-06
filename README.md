@@ -4,7 +4,7 @@
 
 ## Установка
 
-1. Скачай `EZ-Capture-Translator-v0.0.20-Windows-x64.zip` в разделе [Releases](https://github.com/SlavyanSkij/ez-capture-translator/releases) и распакуй архив целиком.
+1. Скачай `EZ-Capture-Translator-v0.20-Windows-x64.zip` в разделе [Releases](https://github.com/SlavyanSkij/ez-capture-translator/releases) и распакуй архив целиком.
 2. Скачай [Index-Translate-9B Q6_K (GGUF)](https://huggingface.co/IndexTeam/Index-Translate-9B-GGUF/resolve/main/Index-Translate-9B.Q6_K.gguf?download=true), примерно 7,56 ГБ.
 3. Переименуй файл модели в `index-translate-9b-q6_k.gguf` и положи рядом с `EZ Capture Translator.exe`.
 4. Запусти программу. После скачивания модели распознавание текста и перевод работают локально.
