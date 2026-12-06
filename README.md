@@ -1,5 +1,7 @@
 # EZ Capture Translator
 
+<img src="assets/ez-capture-translator.png" alt="Иконка EZ Capture Translator" width="96">
+
 Офлайн-переводчик для Windows x64. Выдели область экрана, вставь текст или нажми Ctrl+C дважды, чтобы перевести выделенный текст из другого приложения. Результат появляется рядом с областью захвата.
 
 ## Установка
