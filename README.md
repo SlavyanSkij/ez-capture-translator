@@ -4,12 +4,10 @@
 
 ## Установка
 
-1. Скачай `EZ-Capture-Translator-v0.20-Windows-x64.zip` в разделе [Releases](https://github.com/SlavyanSkij/ez-capture-translator/releases) и распакуй архив целиком.
-2. Скачай [Index-Translate-9B Q6_K (GGUF)](https://huggingface.co/IndexTeam/Index-Translate-9B-GGUF/resolve/main/Index-Translate-9B.Q6_K.gguf?download=true), примерно 7,56 ГБ.
-3. Переименуй файл модели в `index-translate-9b-q6_k.gguf` и положи рядом с `EZ Capture Translator.exe`.
-4. Запусти программу. После скачивания модели распознавание текста и перевод работают локально.
+1. Скачай `EZ-Capture-Translator-v0.21-Windows-x64.zip` в разделе [Releases](https://github.com/SlavyanSkij/ez-capture-translator/releases) и распакуй архив целиком.
+2. Открой `EZ Capture Translator.exe`. При первом запуске программа сама скачает и проверит модель. Требуется интернет и около 7,6 ГБ свободного места для модели. Когда загрузка закончится, перевод заработает офлайн.
 
-SHA-256 модели — `5e47c636c75de6c5065f8550869a744e049451ac591a001968872d5c8b4b7898`.
+Если связь оборвалась, нажми **«Повторить загрузку»**. Программа продолжит с сохранённого места. Если модель уже есть в папке программы, загрузка пропускается.
 
 ## Возможности
 

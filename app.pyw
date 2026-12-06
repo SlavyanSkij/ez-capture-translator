@@ -1,5 +1,6 @@
 import ctypes
 from ctypes import wintypes
+from http.client import HTTPException
 from pathlib import Path
 from queue import Empty, Queue
 import sys
@@ -17,6 +18,7 @@ from hotkeys import (ALT, CTRL, SHIFT, DEFAULT_HOTKEY, Hotkey, load_preferences,
                      load_source_language, read_settings, save_preferences, save_settings,
                      save_source_language)
 from languages import AUTO, TRANSLATION_LANGUAGES, detect_language, resolve_target
+from model_download import MODEL_BYTES, download_model, find_model
 from release_notes import RELEASES, VERSION
 from tray import EXIT, OPEN, TrayIcon
 
@@ -119,6 +121,8 @@ class ScreenTranslator:
             window.withdraw()
         self.window = window
         self.translator = Translator(ROOT)
+        self.needs_model = preload and find_model(self.translator.folder) is None
+        self.model_downloading = False
         self.recognizer = None
         self.preload_done = Event()
         self.messages = Queue()
@@ -182,7 +186,9 @@ class ScreenTranslator:
         self.poll_job = window.after(25, self.poll)
         if start_in_tray:
             self.register_startup_tray_icon()
-        if preload:
+        if self.needs_model:
+            self.window.after_idle(self.start_model_download)
+        elif preload:
             Thread(target=self.prepare_translation, daemon=True).start()
         else:
             self.preload_done.set()
@@ -258,6 +264,10 @@ class ScreenTranslator:
         self.file_button = ttk.Button(toolbar, text='Открыть картинку', command=self.open_image)
         self.file_button.pack(side='left')
         ttk.Button(toolbar, text='Настройки', command=self.open_settings).pack(side='left', padx=(8, 0))
+        self.model_button = ttk.Button(toolbar, text='Загрузка модели…', command=self.start_model_download,
+                                       state='disabled')
+        if self.needs_model:
+            self.model_button.pack(side='left', padx=(8, 0))
         source_header = ttk.Frame(body)
         source_header.grid(row=2, column=0, sticky='w', pady=(0, 5))
         ttk.Label(source_header, text='Язык оригинала').pack(side='left', padx=(0, 8))
@@ -631,6 +641,20 @@ class ScreenTranslator:
                     self.restore_from_tray()
             elif kind == 'source':
                 self.set_source_text(value)
+            elif kind == 'model-progress':
+                if value == MODEL_BYTES:
+                    self.status.set('Проверяю скачанную модель…')
+                else:
+                    percent = value * 100 // MODEL_BYTES
+                    self.status.set(f'Скачиваю модель · {percent}% · {value / 1e9:.2f} из 7,56 ГБ'.replace('.', ','))
+            elif kind == 'model-ready':
+                self.needs_model = self.model_downloading = False
+                self.model_button.pack_forget()
+                self.status.set('Модель скачана. Подготавливаю перевод…')
+            elif kind == 'model-error':
+                self.model_downloading = False
+                self.model_button.configure(text='Повторить загрузку', state='normal')
+                self.status.set(f'Не удалось скачать модель. {value}')
             elif kind == 'status':
                 self.status.set(value)
                 if self.popup is not None:
@@ -688,7 +712,7 @@ class ScreenTranslator:
         self.window.focus_force()
 
     def capture(self):
-        if self.busy or self.capturing:
+        if self.busy or self.capturing or not self.model_available():
             return
         self.cancel_auto_translation()
         self.close_release_notes()
@@ -716,8 +740,8 @@ class ScreenTranslator:
                 self.tray_maximized = self.previous_state == 'zoomed'
             if not self.tray.active:
                 self.tray.add()
-            self.begin(image=image)
-            self.show_translation_popup(bounds)
+            if self.begin(image=image):
+                self.show_translation_popup(bounds)
             return
         if self.previous_state == 'withdrawn':
             return
@@ -818,8 +842,8 @@ class ScreenTranslator:
                 if text:
                     self.close_popup()
                     self.set_source_text(text)
-                    self.begin(text=text)
-                    self.show_translation_popup((*point, *point))
+                    if self.begin(text=text):
+                        self.show_translation_popup((*point, *point))
                 return
         if monotonic() < deadline:
             self.clipboard_job = self.window.after(
@@ -827,6 +851,8 @@ class ScreenTranslator:
             )
 
     def open_image(self):
+        if not self.model_available():
+            return
         self.cancel_auto_translation()
         path = filedialog.askopenfilename(parent=self.window, title='Открыть скриншот', filetypes=[
             ('Изображения', '*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff'), ('Все файлы', '*.*'),
@@ -874,8 +900,8 @@ class ScreenTranslator:
             self.status.set('Выдели текст на экране или вставь его в левое поле.')
 
     def begin(self, *, image=None, path=None, text=None, typed=False):
-        if self.busy or self.capturing:
-            return
+        if self.busy or self.capturing or not self.model_available():
+            return False
         self.cancel_auto_translation()
         self.typed_request = text if typed else None
         self.set_busy(True)
@@ -888,6 +914,41 @@ class ScreenTranslator:
             self.status.set('Распознаю текст…' if text is None else 'Перевожу…')
         Thread(target=self.process, args=(image, path, text, self.source_language, self.target_language),
                daemon=True).start()
+        return True
+
+    def model_available(self):
+        if not self.needs_model:
+            return True
+        if self.window.state() == 'withdrawn':
+            self.restore_from_tray()
+        return False
+
+    def start_model_download(self):
+        if not self.needs_model or self.model_downloading:
+            return
+        self.model_downloading = True
+        self.model_button.configure(text='Загрузка модели…', state='disabled')
+        self.status.set('Подключаюсь для загрузки модели · 7,56 ГБ')
+        Thread(target=self.install_model, daemon=True).start()
+
+    def install_model(self):
+        last_update = 0.0
+
+        def progress(size):
+            nonlocal last_update
+            now = monotonic()
+            if now - last_update >= 0.3 or size == MODEL_BYTES:
+                self.messages.put(('model-progress', size))
+                last_update = now
+
+        try:
+            result = download_model(self.translator.folder, progress, self.translator.closed)
+        except (OSError, RuntimeError, HTTPException) as error:
+            self.messages.put(('model-error', str(error)))
+            return
+        if result is not None and not self.translator.closed.is_set():
+            self.messages.put(('model-ready', None))
+            self.prepare_translation()
 
     def prepare_translation(self):
         ready = False

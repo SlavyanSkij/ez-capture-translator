@@ -13,8 +13,8 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from languages import (AUTO, DEFAULT_TARGET, TRANSLATION_LANGUAGES, count_scripts,
                        normalize_language, normalize_target_language)
+from model_download import MODEL_FILENAME, find_model
 
-MODEL_FILENAME = 'index-translate-9b-q6_k.gguf'
 OCR_MODELS = {'ar': 'arabic', 'hi': 'devanagari', 'ko': 'korean', 'ru': 'eslav'}
 OCR_PARAMS = {
     'Global.use_cls': False,
@@ -176,9 +176,9 @@ class Translator:
         if self.process is not None and self.process.poll() is None:
             return
         runner = self.folder / 'runner'
-        model = self.folder / MODEL_FILENAME
+        model = find_model(self.folder)
         executable = runner / 'llama-server.exe'
-        if not executable.is_file() or not model.is_file():
+        if not executable.is_file() or model is None:
             raise RuntimeError('В папке программы не хватает движка или файла модели.')
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
