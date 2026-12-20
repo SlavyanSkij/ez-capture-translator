@@ -199,12 +199,41 @@ class AppWorkflowTests(unittest.TestCase):
         self.root.update()
         self.assertIn('.focus', str(self.app.style.layout('TCheckbutton')))
 
+    def test_switch_model_and_reload_settings(self):
+        from model_download import SMALL_MODEL, MODELS
+        folder = self.app.engine_folder = Path(self.folder.name)
+        (folder / MODELS[SMALL_MODEL].filename).write_bytes(b'test')
+        self.app.cache_result('old', 'cached')
+        self.app.busy = True
+        with self.assertRaises(ValueError):
+            self.app.activate_model(SMALL_MODEL)
+        self.app.busy = False
+        self.app.activate_model(SMALL_MODEL)
+        self.assertTrue(self.backend.closed.is_set())
+        self.assertEqual(self.app.translator.model_id, SMALL_MODEL)
+        self.assertFalse(self.app.memory_cache)
+        self.assertEqual(json.loads(self.app.settings_path.read_text())['model_id'], SMALL_MODEL)
+
+    def test_ocr_cache_is_bounded_and_clearable(self):
+        reader = self.app.recognizer = Mock()
+        reader.recognize_details.return_value = SimpleNamespace(text='test', uncertain=())
+        image = Image.new('RGB', (24, 20))
+        for lang in ['en', 'ru', 'en']:
+            self.app.recognize_image(image, lang, 'normal')
+        self.assertEqual(reader.recognize_details.call_count, 2)
+        for value in range(24):
+            self.app.recognize_image(Image.new('RGB', (24, 20), value), 'en', 'contrast')
+        self.assertEqual(len(self.app.ocr_cache), 16)
+        self.app.cache_result('key', 'abc')
+        self.app.clear_caches()
+        self.assertFalse(self.app.ocr_cache or self.app.memory_cache)
+
     def test_direct_image_translation_and_cache(self):
         self.app.ocr_mode = 'vision'
         self.backend.folder = Path(self.folder.name)
         self.backend.translate_image = Mock(return_value='Прямой перевод')
         image = Image.new('RGB', (110, 30))
-        with patch.dict(self.app.process.__globals__, vision_available=lambda _: True), \
+        with patch.dict(self.app.process.__globals__, vision_available=lambda *_: True), \
                 patch.object(self.app, 'recognize_image', side_effect=AssertionError):
             for _ in range(2):
                 self.app.begin(image=image)
@@ -433,6 +462,23 @@ class AppWorkflowTests(unittest.TestCase):
             rect = ctypes.wintypes.RECT()
             self.assertTrue(USER32.GetWindowRect(handle, ctypes.byref(rect)))
             self.assertEqual((rect.left, rect.top), position)
+
+    def test_coalesce_partial_and_discard_result_cancelled_before_render(self):
+        app = self.app
+        with patch.dict(app.begin.__globals__, Thread=Mock()):
+            self.assertTrue(app.begin(text='old', capture_seconds=0.15))
+        request = app.cancel_event
+        for i in range(100):
+            app.queue_partial(request, str(i))
+        with patch.object(app, 'update_stream') as draw:
+            self.until(lambda: draw.called)
+            draw.assert_called_once_with('99')
+            self.assertGreaterEqual(app.first_render, 0.15)
+        app.messages.put(('translation', ('Stale', 'en', 'ru', 'old', {}, None, 'normal')))
+        app.stop_translation()
+        self.until(lambda: not app.busy)
+        self.assertNotIn('Stale', self.output())
+        self.assertFalse(app.workspace_data.history())
 
     def test_partial_cancel_and_repeated_result_from_cache(self):
         self.app.set_source_text('An example')

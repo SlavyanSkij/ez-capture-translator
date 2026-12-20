@@ -9,7 +9,7 @@ using System.Security.Cryptography;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("EZ Capture Translator Setup")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion(Payload.Version)]
 
 static class Installer
 {
@@ -131,7 +131,7 @@ static class Installer
         Application.EnableVisualStyles();
         string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                                      "Programs", Name);
-        using (var form = new Form { Text = Name + " 1.0", ClientSize = new Size(420, 105),
+        using (var form = new Form { Text = Name + " " + Payload.Version, ClientSize = new Size(420, 105),
             FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen,
             ControlBox = false, Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) })
         using (var worker = new BackgroundWorker { WorkerReportsProgress = true })

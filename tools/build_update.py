@@ -15,6 +15,16 @@ def git(*args):
     return subprocess.check_output(['git', *args], cwd=ROOT)
 
 
+def release_version(source):
+    notes = ast.parse(source)
+    releases = next(node.value for node in notes.body if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == 'RELEASES' for target in node.targets))
+    version = ast.literal_eval(releases)[0][0]
+    if not re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,2}', version):
+        raise ValueError('Некорректная версия в release_notes.py.')
+    return version
+
+
 def build_update(ref, output):
     commit = git('rev-parse', '--verify', '--end-of-options', f'{ref}^{{commit}}').decode().strip()
     files = git('ls-tree', '-z', commit).decode().split('\0')
@@ -26,12 +36,7 @@ def build_update(ref, output):
     if not {'app.pyw', 'app_update.py', 'release_notes.py', 'update_check.py'} <= set(names):
         raise ValueError('Этот коммит не поддерживает встроенные обновления.')
 
-    notes = ast.parse(git('show', f'{commit}:release_notes.py'))
-    releases = next(node.value for node in notes.body if isinstance(node, ast.Assign)
-                    and any(isinstance(target, ast.Name) and target.id == 'RELEASES' for target in node.targets))
-    version = ast.literal_eval(releases)[0][0]
-    if not re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,2}', version):
-        raise ValueError('Некорректная версия в release_notes.py.')
+    version = release_version(git('show', f'{commit}:release_notes.py'))
 
     destination = output / f'EZ-Capture-Translator-{version}-code-update.zip'
     output.mkdir(parents=True, exist_ok=True)

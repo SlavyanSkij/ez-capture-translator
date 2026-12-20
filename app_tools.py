@@ -6,8 +6,8 @@ from tkinter import messagebox, simpledialog, ttk
 
 from PIL import Image, ImageTk
 
-from engine import Translator
 from vision import vision_available
+from model_download import SMALL_MODEL
 from game_capture import client_bounds, foreground_window, restore_region, window_profile
 from hotkeys import ALT, CTRL, SHIFT, KEY_NAMES, Hotkey, save_settings
 from languages import AUTO, TRANSLATION_LANGUAGES
@@ -353,7 +353,7 @@ class AppTools:
                 'speech_rate', 'speech_voice')}
 
     def apply_tool_options(self, data):
-        if self.busy or self.capturing or self.model_downloading:
+        if self.resources_busy() or self.capturing:
             raise ValueError('Дождись завершения перевода, захвата или скачивания модели.')
         options = self.option_snapshot()
         if type(data.get('speech_rate')) is int and data['speech_rate'] in RATES.values():
@@ -378,15 +378,19 @@ class AppTools:
             options['cpu_threads'] = val
         if 'popup_options' in data:
             options['popup_options'] = self.parse_popup_options(data['popup_options'])
-        if data.get('ocr_mode') == 'vision' and not vision_available(self.settings_path.parent):
-            raise ValueError('Установи модуль mmproj Q8_0 рядом с EXE или выбери обычное распознавание.')
+        if data.get('ocr_mode') == 'vision' and not vision_available(self.engine_folder, self.model_id == SMALL_MODEL):
+            raise ValueError('Скачай подходящий модуль в «Модели перевода» или выбери обычное распознавание.')
+        if any(options[k] != getattr(self, k) for k in ('backend_mode', 'gpu_layers', 'cpu_threads')):
+            options['performance_profile'] = 'custom'
         if not self.save_tool_settings(options):
             raise OSError('Не удалось записать файл настроек.')
         if (self.backend_mode, self.gpu_layers, self.cpu_threads) != (
                 options['backend_mode'], options['gpu_layers'], options['cpu_threads']):
             self.translator.close()
-            self.translator = Translator(self.translator.folder, backend=options['backend_mode'],
-                                         gpu_layers=options['gpu_layers'], cpu_threads=options['cpu_threads'])
+            self.profile = 'custom'
+            self.backend_mode, self.gpu_layers = options['backend_mode'], options['gpu_layers']
+            self.cpu_threads = options['cpu_threads']
+            self.translator = self.new_engine()
         self.close_popup()
         for key, value in options.items():
             setattr(self, key, value)
@@ -414,11 +418,9 @@ class AppTools:
         if self.speech_voice:
             voices[self.speech_voice] = self.speech_voice
         for index, (key, title, choices, current, hint) in enumerate((
-            ('backend_mode', 'На чём переводить', BACKENDS, self.backend_mode,
-             'В режиме «Авто» при недоступности видеокарты используется процессор.'),
             ('ocr_mode', 'Чтение с картинки', OCR_MODES, self.ocr_mode,
              'Для прямого перевода выбери язык назначения. ИИ выдаёт только перевод, без текста оригинала.'
-             if vision_available(self.settings_path.parent) else 'Для прямого перевода нужен модуль mmproj Q8_0.'),
+             if vision_available(self.engine_folder, self.model_id == SMALL_MODEL) else 'Для прямого перевода нужен модуль mmproj Q8_0.'),
             ('translation_style', 'Стиль перевода', STYLES, self.translation_style,
              'Для инструкций подойдёт технический стиль, для рассказов — литературный.'),
             ('speech_rate', 'Скорость речи', RATES, self.speech_rate, ''),
@@ -434,6 +436,10 @@ class AppTools:
                 ttk.Label(panel, text=hint, wraplength=460).grid(
                     row=row + 1, columnspan=2, sticky='w', pady=(0, 9))
             variables[key] = (var, choices)
+        ttk.Label(panel, wraplength=460, text=(
+            'OCR — базовая модель для китайского и латиницы, отдельные модели для кириллицы, '
+            'арабской письменности, деванагари и корейского. Перевод текста поддерживает больше языков.'
+        )).grid(row=8, columnspan=2, sticky='w', pady=4)
         voice_picker = picker
         results = SimpleQueue()
 
@@ -467,6 +473,8 @@ class AppTools:
                 messagebox.showwarning('Настройки', str(error), parent=dialog)
             else:
                 dialog.destroy()
+        ttk.Button(panel, text='Производительность…', command=lambda: self.open_performance(dialog)).grid(
+            row=11, column=0, sticky='w', pady=(12, 0))
         ttk.Button(panel, text='Сохранить', style='Accent.TButton', command=apply).grid(
             row=11, column=1, sticky='e', pady=(12, 0))
         self.finish_option_window(dialog, 'advanced_settings')

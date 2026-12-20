@@ -181,15 +181,19 @@ def normalize_target_language(code):
     return code if isinstance(code, str) and code in TRANSLATION_LANGUAGES else DEFAULT_TARGET
 
 
+def resolve_direction(source, target, text, detected=None):
+    if source == AUTO:
+        source = detect_language(text) if detected is None else detected
+        if target == 'ru':
+            target = AUTO
+    return source, resolve_target(target, source, text)
+
+
 def resolve_target(selected, source, text):
     if selected != AUTO:
         return selected
     if source == 'ru':
         return 'en'
-    if source == AUTO:
-        counts = count_scripts(text)
-        if counts['cyrillic'] > counts['latin']:
-            return 'en'
     return 'ru'
 
 
@@ -229,10 +233,27 @@ def detect_language(text):
     if script not in SHARED_SCRIPTS:
         return script
     if script == 'cyrillic':
+        # OCR often substitutes visually identical Latin glyphs inside a word.
+        folded = text.casefold().translate(str.maketrans('aceopxy', 'асеорху'))
+        words = set(re.findall('[а-яёіїєґў]+', folded))
+        if words & {'дякую', 'привіт', 'допомогу', 'будьмо', 'вітаю', 'допомога'}:
+            return 'uk'
+        if 'ў' in folded or words & {'дзякуй', 'прывітанне', 'калі', 'беларуская', 'тэкст', 'дзякуем', 'гэта'}:
+            return 'be'
+        if words & {'здравейте', 'здравей', 'добър'} or words == {'благодаря'}:
+            return 'bg'
+        if re.search('[ђћ]', folded) or 'хвала' in words:
+            return 'sr'
+        if re.search('[қғұә]', folded):
+            return 'kk'
         if re.search('[ЇїЄєҐґ]', text):
             return 'uk'
-        if re.search('[Ўў]', text) and re.search('[Іі]', text):
-            return 'be'
+        if not re.search('[^а-яё]', ''.join(c for c in folded if character_script(c) == 'cyrillic')):
+            if words & {'привет', 'спасибо', 'здравствуйте', 'пожалуйста', 'пока', 'хорошо',
+                        'помощь', 'сегодня', 'почему', 'меня', 'тебя', 'сейчас', 'нужно', 'нет', 'дела', 'что', 'это', 'тебе'} or words == {'да'}:
+                return 'ru'
+    if script == 'latin' and text.strip(' !?.').casefold() in {'hi', 'hello', 'yes', 'no', 'thanks', 'ok', 'open', 'save', 'help'}:
+        return 'en'
     if script == 'bn' and re.search('[ৰৱ]', text):
         return 'as'
     if script == 'ar' and re.search('[ٹڈڑںھۓے]', text):
@@ -247,8 +268,11 @@ def detect_language(text):
     except LangDetectException:
         return AUTO
     code = DETECTOR_CODES.get(most_likely.lang, most_likely.lang)
+    if script == 'latin' and counts['cyrillic'] and code != 'en':
+        return AUTO
     if most_likely.prob >= 0.85 and code in TRANSLATION_LANGUAGES:
-        if script == 'cyrillic' and counts[script] < 16 and code != 'ru':
+        if script == 'cyrillic' and code == 'ru' and (
+                counts[script] < 6 or re.search('[іІјЈљЉњЊџЏќЌүҮөӨңҢ]', text)):
             return AUTO
         if script == 'latin' and counts['latin'] < 12 and code not in {'en', 'fr', 'es', 'de', 'pt'}:
             return AUTO

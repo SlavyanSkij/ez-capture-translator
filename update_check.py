@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass
 from http.client import HTTPException
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, urlopen
 
 
 PROJECT = 'SlavyanSkij/ez-capture-translator'
@@ -12,6 +12,10 @@ API_URL = f'https://api.github.com/repos/{PROJECT}/releases/latest'
 CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 VERSION_PATTERN = re.compile(r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,2}')
 MAX_PATCH_BYTES = 16 * 1024 * 1024
+HEADERS = {'User-Agent': 'EZ Capture Translator'}
+# Pin the publisher's BCRYPT_RSAPUBLIC_BLOB in a trusted build before distributing
+# component updates. Once pinned, unsigned legacy ZIPs must never be offered.
+PUBLISHER_KEY = None
 
 
 @dataclass(frozen=True)
@@ -19,6 +23,9 @@ class UpdatePackage:
     url: str
     size: int
     sha256: str
+    components: tuple = ()
+    signed: bool = False
+    base: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,26 +83,72 @@ def release_url(version):
     return None
 
 
-def check_for_update(installed):
-    headers = {'User-Agent': 'EZ Capture Translator'}
+def release_asset(url, *, method='GET'):
+    from app_update import ReleaseRedirect, trusted_download
+
+    if not trusted_download(url):
+        raise ValueError('Недопустимый адрес файла обновления.')
+    opener = build_opener(ReleaseRedirect())
+    return opener.open(Request(url, headers=HEADERS, method=method), timeout=8)
+
+
+def small_asset(url, limit):
+    with release_asset(url) as response:
+        data = response.read(limit + 1)
+    if not data or len(data) > limit:
+        raise ValueError('Неверный размер метаданных обновления.')
+    return data
+
+
+def available_package(offer, installed, *, fallback=False):
+    if offer is None:
+        return None
+    version = offer.version
+    base = f'{RELEASES_URL}/download/v{version}/'
     try:
-        request = Request(API_URL, headers={**headers, 'Accept': 'application/vnd.github+json'})
+        if PUBLISHER_KEY:
+            from update_components import signed_package
+
+            url = base + f'EZ-Capture-Translator-{version}-from-{installed}.json'
+            return UpdateOffer(version, signed_package(
+                small_asset(url, 8192), small_asset(url + '.sig', 1024),
+                PUBLISHER_KEY, installed, version))
+        if not fallback:
+            return offer
+        # Older releases publish the checksum alongside the ZIP. A successful
+        # tag lookup alone is insufficient to offer an unattended download.
+        name = patch_name(version)
+        url = base + name
+        checksum = small_asset(url + '.sha256', 1024).decode('ascii').strip()
+        match = re.fullmatch(r'([a-f0-9]{64})  ' + re.escape(name), checksum)
+        if match:
+            with release_asset(url, method='HEAD') as response:
+                size = int(response.headers.get('Content-Length', '0'))
+            if 0 < size <= MAX_PATCH_BYTES:
+                return UpdateOffer(version, UpdatePackage(url, size, match[1]))
+    except (HTTPException, OSError, ValueError):
+        pass  # The release page is still usable even without compatible assets.
+    return UpdateOffer(version)
+
+
+def check_for_update(installed):
+    try:
+        request = Request(API_URL, headers={**HEADERS, 'Accept': 'application/vnd.github+json'})
         with urlopen(request, timeout=6) as response:
             release = json.loads(response.read(256 * 1024))
         tag = release.get('tag_name') if isinstance(release, dict) else None
         if isinstance(tag, str) and tag.startswith('v') and version_key(tag[1:]) is not None:
-            return update_offer(release, installed)
+            return available_package(update_offer(release, installed), installed)
     except (OSError, HTTPException, ValueError):
         pass  # The public release link still works when the anonymous API is rate-limited.
     try:
-        request = Request(f'{RELEASES_URL}/latest', headers=headers, method='HEAD')
-        with urlopen(request, timeout=6) as response:
+        with release_asset(f'{RELEASES_URL}/latest', method='HEAD') as response:
             actual = urlsplit(response.geturl())
         prefix = f'/{PROJECT}/releases/tag/'
         if actual.scheme == 'https' and actual.netloc == 'github.com' and actual.path.startswith(prefix):
             tag = actual.path.removeprefix(prefix)
             if tag.startswith('v') and version_key(tag[1:]) is not None:
-                return update_offer({'tag_name': tag}, installed)
+                return available_package(update_offer({'tag_name': tag}, installed), installed, fallback=True)
     except (OSError, HTTPException, ValueError):
         pass
     raise RuntimeError('Не удалось проверить обновления.')

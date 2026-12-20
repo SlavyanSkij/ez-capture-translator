@@ -1,6 +1,8 @@
 from collections import Counter
+import ctypes
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -14,15 +16,18 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 from languages import (AUTO, DEFAULT_TARGET, TRANSLATION_LANGUAGES, count_scripts,
                        normalize_language, normalize_target_language)
-from model_download import find_model
+from model_download import DEFAULT_MODEL, SMALL_MODEL, find_model
 from vision import image_content, verified_projector
 
 OCR_MODELS = {'ar': 'arabic', 'hi': 'devanagari', 'ko': 'korean', 'ru': 'eslav'}
 OCR_PARAMS = {
+    # Captures are already scaled in recognize_details. RapidOCR's 736 px
+    # minimum otherwise expands a single subtitle into a multi-megapixel image.
+    'Det.limit_side_len': 256,
     'Global.use_cls': False,
     'Global.log_level': 'error',
     'EngineConfig.onnxruntime.intra_op_num_threads': 4,
@@ -55,22 +60,39 @@ def translation_parts(text):
     yield from prose_parts(text[offset:], offset == 0 or text[offset - 1] == '\n')
 
 
-def prose_parts(text, line_start):
+def prose_parts(text, line_start, *, protect=False):
     if line_start:
         marker = LIST_MARKER.match(text.lstrip())
         if marker:
             end = len(text) - len(text.lstrip()) + marker.end()
             yield False, text[:end]
             text = text[end:]
+    # Keep whole protected tokens at document chunk boundaries, even in a long URL.
+    spans = INLINE.finditer(text) if protect and len(text) > 500 else iter(())
+    span = next(spans, None)
+    offset = 0
     # Bound input in bytes, since CJK and Cyrillic can take more tokens per character.
     while text:
         window = text[:2000].encode('utf-8')[:2000].decode('utf-8', errors='ignore')
         end = len(window)
         if end < len(text):
-            boundary = max((m.end() for m in BREAK.finditer(window)), default=0)
+            boundary = window.rfind('\n') + 1
+            if boundary < end // 3:
+                boundary = max((m.end() for m in BREAK.finditer(window)), default=0)
             if boundary < end // 3:
                 boundary = max(window.rfind(' '), window.rfind('\t')) + 1
             end = boundary or end
+            while span and span.end() <= offset + end:
+                span = next(spans, None)
+            if span and span.start() < offset + end:
+                end = span.start() - offset
+                if not end:
+                    yield False, span.group()
+                    text = text[span.end() - offset:]
+                    offset = span.end()
+                    span = next(spans, None)
+                    continue
+        offset += end
         part, text = text[:end], text[end:]
         core = part.strip()
         if not core:
@@ -79,9 +101,73 @@ def prose_parts(text, line_start):
         start = len(part) - len(part.lstrip())
         if start:
             yield False, part[:start]
-        yield any(c.isalpha() for c in core), core
+        yield any(c.isalpha() for c in core) and not (protect and INLINE.fullmatch(core)), core
         if start + len(core) < len(part):
             yield False, part[start + len(core):]
+
+
+BLOCK = re.compile(r'\x60{3}[\s\S]*?(?:\x60{3}|\Z)|(?:\r?\n[ \t]*){2,}')
+INLINE = re.compile(
+    r'\x60[^\x60\r\n]+\x60|(?i:https?)://[^\s<>\x60]+|%[A-Za-z_]\w*%|\$\{[^{}\r\n]+\}'
+    r'|\$[A-Za-z_]\w*|\{\{[^{}\r\n]+\}\}|' + PROTECTED_ITEMS.pattern
+)
+
+
+def document_parts(text):
+    """Keep adjacent lines together, with exact layout and code on the outside."""
+    offset = 0
+    for hit in BLOCK.finditer(text):
+        yield from document_prose(text[offset:hit.start()])
+        yield False, hit.group()
+        offset = hit.end()
+    yield from document_prose(text[offset:])
+
+
+def document_prose(text):
+    yield from prose_parts(text, '\n' not in text, protect=True)
+
+
+def literal_parts(text):
+    offset = 0
+    for hit in INLINE.finditer(text):
+        yield from translation_parts(text[offset:hit.start()])
+        yield False, hit.group()
+        offset = hit.end()
+    yield from translation_parts(text[offset:])
+
+
+BRACED_NAME = re.compile(r'(?<![\x60\{$])\{[^\W\d]\w*\}(?![\x60\}])')
+
+
+def restore_name(source, result):
+    """Repair a single translated variable only when correspondence is unambiguous."""
+    if '{' not in source:
+        return result
+    expected = BRACED_NAME.findall(source)
+    found = BRACED_NAME.findall(result)
+    if len(expected) == len(found) == 1 and expected != found:
+        return result.replace(found[0], expected[0], 1)
+    return result
+
+
+def inline_items(line):
+    return Counter(item.rstrip('.,!?;:。') if item.lower().startswith(('http://', 'https://')) else item
+                   for item in INLINE.findall(line))
+
+
+def intact(source, result):
+    lines = result.splitlines()
+    if len(lines) != len(source.splitlines()):
+        return False
+    for before, after in zip(source.splitlines(), lines):
+        if before.strip() and not after.strip():
+            return False
+        marker = LIST_MARKER.match(before.lstrip())
+        if marker and not after.lstrip().startswith(marker.group()):
+            return False
+        if inline_items(before) != inline_items(after):
+            return False
+    return True
 
 
 def load_image(path):
@@ -107,11 +193,50 @@ class OCRResult:
     uncertain: tuple[str, ...] = ()
 
 
+def focus_text(image):
+    """Only trim genuinely uniform margins, never guess which subtitle to keep."""
+    if image.width * image.height < 16_000:
+        return image
+    corner = image.getpixel((0, 0))
+    if any(image.getpixel(point) != corner for point in
+           ((image.width - 1, 0), (0, image.height - 1), (image.width - 1, image.height - 1))):
+        return image
+    box = ImageChops.difference(image, Image.new('RGB', image.size, corner)).getbbox()
+    if not box:
+        return image
+    x, y, right, bottom = box
+    if (right - x) * (bottom - y) > image.width * image.height // 3:
+        return image
+    return ImageOps.expand(image.crop(box), border=28, fill=corner)
+
+
+def reading_order(boxes, rtl=False):
+    """Split only at wide empty gutters spanning two or more rows on each side."""
+    if len(boxes) < 4:
+        return range(len(boxes))
+    import numpy as np
+    lows, highs = np.min(boxes, axis=1), np.max(boxes, axis=1)
+    height = max(1, np.median(highs[:, 1] - lows[:, 1]))
+    order = np.argsort(lows[:, 0])
+    gaps = lows[order[1:], 0].astype(float) - np.maximum.accumulate(highs[order[:-1], 0])
+    cut = int(gaps.argmax()) + 1
+    if gaps[cut - 1] < 2 * height or min(cut, len(order) - cut) < 2:
+        return range(len(boxes))
+    left = set(order[:cut])
+    a, b = sorted(left), sorted(set(order) - left)
+    if any(np.ptp(lows[col, 1]) < height for col in (a, b)):
+        return range(len(boxes))
+    if min(highs[a, 1].max(), highs[b, 1].max()) <= max(lows[a, 1].min(), lows[b, 1].min()):
+        return range(len(boxes))
+    return b + a if rtl else a + b
+
+
 class Recognizer:
-    def __init__(self):
+    def __init__(self, threads=4):
         from rapidocr import RapidOCR
 
-        self.ocr = RapidOCR(params=OCR_PARAMS)
+        self.params = {**OCR_PARAMS, 'EngineConfig.onnxruntime.intra_op_num_threads': threads}
+        self.ocr = RapidOCR(params=self.params)
         self.specialists = {}
 
     def specialist(self, code):
@@ -121,7 +246,7 @@ class Recognizer:
             script = OCR_MODELS[code]
             model_path = Path(self.ocr.cfg.Global.model_root_dir) / f'{script}_PP-OCRv5_rec_mobile.onnx'
             self.specialists[code] = RapidOCR(params={
-                **OCR_PARAMS,
+                **self.params,
                 'Rec.ocr_version': OCRVersion.PPOCRV5,
                 'Rec.model_type': ModelType.MOBILE,
                 # With the explicit Arabic ONNX, keep its logical Unicode output.
@@ -187,14 +312,15 @@ class Recognizer:
     def recognize_details(self, image, source_language='en', *, mode='normal'):
         import numpy as np
 
+        if image.mode != 'RGB':
+            image = image.convert('RGB')
+        image = focus_text(image)
         scale = max(0.5, min(3, 1950 / max(image.size)))
         if mode == 'upscale':
             scale = max(scale, min(4.5, 2700 / max(image.size)))
         elif min(image.size) >= 80 and max(image.size) >= 500:
             # Avoid upscaling large UI captures to three times their native size.
             scale = min(scale, 1.5)
-        if image.mode != 'RGB':
-            image = image.convert('RGB')
         if mode == 'contrast':
             image = ImageOps.autocontrast(image.convert('L')).convert('RGB')
         elif mode == 'invert':
@@ -210,6 +336,11 @@ class Recognizer:
             return self.recognize_pixels(pixels, code)
 
         result = recognize_at_scale(scale)
+        if mode == 'normal' and (result is None or not result.txts):
+            low, high = image.convert('L').getextrema()
+            if 0 < high - low < 64:
+                image = ImageOps.autocontrast(image.convert('L')).convert('RGB')
+                result = recognize_at_scale(scale)
         if result is None or not result.txts:
             return OCRResult('')
         overlaps = overlapping_ocr_lines(result.boxes)
@@ -229,7 +360,8 @@ class Recognizer:
         parts = []
         previous = None
         left_to_right = code != 'ar' and (code != AUTO or not count_scripts(' '.join(result.txts))['ar'])
-        for line, box in zip(result.txts, result.boxes, strict=True):
+        for index in reading_order(result.boxes, not left_to_right):
+            line, box = result.txts[index], result.boxes[index]
             left, top = np.min(box, axis=0)
             right, bottom = np.max(box, axis=0)
             height = bottom - top
@@ -343,8 +475,49 @@ def disconnect_on_cancel(cancel_event, finished, connection_socket):
             return
 
 
+GAME_RESERVE_MIB = 6144
+
+
+def available_vram():
+    """Query the NVIDIA driver once per gaming startup. Leave multi-GPU placement to llama.cpp."""
+    try:
+        nvml = ctypes.WinDLL('nvml.dll', winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+        if nvml.nvmlInit_v2():
+            return None
+        try:
+            count = ctypes.c_uint()
+            if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) or count.value != 1:
+                return None
+            device = ctypes.c_void_p()
+            if nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(device)):
+                return None
+            memory = (ctypes.c_ulonglong * 3)()  # total, free, used (bytes)
+            if not nvml.nvmlDeviceGetMemoryInfo(device, memory):
+                return memory[1] // 1048576
+        finally:
+            nvml.nvmlShutdown()
+    except (AttributeError, OSError):
+        return None
+
+
+@lru_cache(maxsize=4)
+def runtime_options(executable, gaming=False):
+    # Older portable installations may have a different llama.cpp build.
+    try:
+        help_text = subprocess.check_output(
+            [str(executable), '--help'], stderr=subprocess.STDOUT, timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    flags = [('--cache-ram', '0'), ('--threads-http', '2'), ('--no-warmup',),
+             ('--poll', '0'), ('--poll-batch', '0'), ('--load-mode', 'none')]
+    if gaming:
+        flags.extend([('--prio', '-1'), ('--fit-target', str(GAME_RESERVE_MIB))])
+    return [arg for flag in flags if flag[0].encode() in help_text for arg in flag]
+
+
 class Translator:
-    def __init__(self, folder, backend='auto', gpu_layers=None, cpu_threads=None):
+    def __init__(self, folder, backend='auto', gpu_layers=None, cpu_threads=None, *, gaming=False, model_id=DEFAULT_MODEL):
         if backend not in ('auto', 'gpu', 'cpu'):
             raise ValueError('Неизвестный режим CPU/GPU.')
         if gpu_layers is not None and (type(gpu_layers) is not int or gpu_layers < 1):
@@ -355,6 +528,8 @@ class Translator:
         self.backend_mode = backend
         self.gpu_layer_limit = gpu_layers
         self.cpu_threads = cpu_threads
+        self.gaming = gaming
+        self.model_id = model_id
         self.backend = None
         self.gpu_layers = None
         self.total_gpu_layers = None
@@ -385,6 +560,10 @@ class Translator:
             return [cpu]
         if self.backend_mode == 'gpu':
             return [gpu]
+        if self.gaming:
+            free = available_vram()
+            if free is not None and free <= GAME_RESERVE_MIB:
+                return [cpu]
         return [gpu, cpu]
 
     def start(self, cancel_event=None):
@@ -396,7 +575,7 @@ class Translator:
         if self.process is not None and self.process.poll() is None:
             return
         runner = self.folder / 'runner'
-        model = find_model(self.folder)
+        model = find_model(self.folder, self.model_id)
         executable = runner / 'llama-server.exe'
         if not executable.is_file() or model is None:
             raise RuntimeError('В папке программы не хватает движка или файла модели.')
@@ -406,7 +585,7 @@ class Translator:
         self.address = f'http://127.0.0.1:{port}'
         args = [str(executable), '-m', str(model), '--host', '127.0.0.1', '--port', str(port),
                 '-c', '4096', '-np', '1', '--api-key', self.key, '--no-webui', '--no-cache-prompt', '--jinja',
-                '--log-verbosity', '4']
+                '--log-verbosity', '4', *runtime_options(executable, self.gaming)]
         if projector:
             args.extend(['--mmproj', str(projector)])
         for options in self.backend_options():
@@ -454,7 +633,7 @@ class Translator:
                                 healthy = True
                             return
                     except (URLError, TimeoutError, ConnectionError):
-                        self.closed.wait(0.25)
+                        self.closed.wait(0.08)
             finally:
                 if not healthy:
                     with self.lock:
@@ -514,13 +693,63 @@ class Translator:
                 last = now
                 on_partial(''.join(output) + value)
 
-        for translate, part in translation_parts(text):
+        previous = ''
+        def emit(translate, part, grouped=True):
+            nonlocal previous
             check_cancelled(cancel_event)
-            if translate:
-                part = self._translate_part(
-                    part, source_language, target_language, context=context, style=style,
+            if not translate:
+                if '\n\n' in part.replace('\r', '') or part.startswith('\x60\x60\x60'):
+                    previous = ''
+                output.append(part)
+                return
+            hints = context.encode()[:900].decode(errors='ignore') if grouped else ''
+            if previous and grouped:
+                hints += ' 前文（只供参考，不要翻译）：' + json.dumps(previous, ensure_ascii=False)
+            value = self._translate_part(
+                part, source_language, target_language, context=hints, style=style,
+                cancel_event=cancel_event, on_partial=partial, on_stats=stats.update)
+            value = restore_name(part, value)
+            if hints and not intact(part, value) and not value.endswith('\n…'):
+                # Some models echo reference text. Keep the source separate on retry.
+                value = self._translate_part(
+                    part, source_language, target_language, context='', style=style,
                     cancel_event=cancel_event, on_partial=partial, on_stats=stats.update)
-            output.append(part)
+                value = restore_name(part, value)
+            clipped = value.endswith('\n…')
+            if (grouped or INLINE.search(part)) and (clipped or not intact(part, value)):
+                if grouped and '\n' in part:
+                    # Preserve the marker with its punctuation and give each line one
+                    # complete attempt before separating inline tokens.
+                    for row in re.split(r'(\r?\n)', part):
+                        if row in ('\r\n', '\n'):
+                            output.append(row)
+                        else:
+                            for flag, piece in prose_parts(row, True, protect=True):
+                                emit(flag, piece, False)
+                    return
+                pieces = list(literal_parts(part))
+                if len(pieces) > 1:
+                    for flag, piece in pieces:
+                        emit(flag, piece, False)
+                    return
+            if clipped and len(part) > 80:
+                mid = len(part) // 2
+                cut = part.rfind(' ', mid // 2, mid + 1)
+                cut = cut if cut > 0 else mid
+                for piece in (part[:cut], part[cut:]):
+                    for flag, chunk in document_prose(piece):
+                        emit(flag, chunk)
+                return
+            if '\n' in part and intact(part, value):
+                # Restore CRLF, indentation and tabs on each original line.
+                chunks = iter(value.splitlines())
+                value = re.sub(r'[^\r\n]+', lambda m: re.match(r'[ \t]*', m[0])[0]
+                               + next(chunks).strip() + re.search(r'[ \t]*$', m[0])[0], part)
+            output.append(value)
+            previous = (previous + ' ' + part).encode()[-384:].decode(errors='ignore')
+
+        for translate, part in document_parts(text):
+            emit(translate, part)
         check_cancelled(cancel_event)
         if on_stats and stats:
             stats.update(seconds=time.monotonic() - started,
@@ -550,15 +779,19 @@ class Translator:
             prompt += '\n背景信息：' + escape_chat_markers(context)
         if style:
             prompt += '\n译文风格：' + escape_chat_markers(style)
-        payload['messages'][0]['content'] = image_content(image, prompt)
+        payload['messages'][0]['content'] = image_content(focus_text(image.convert('RGB') if image.mode != 'RGB' else image), prompt)
+        self.start_vision(cancel_event)
+        return self._generate(payload, started, cancel_event, on_partial, on_stats)
+
+    def start_vision(self, cancel_event=None):
         with self.start_lock:
             check_cancelled(cancel_event)
             if not self.vision_loaded or self.process is None or self.process.poll() is not None:
-                projector = verified_projector(self.folder, lambda: check_cancelled(cancel_event))
+                projector = verified_projector(self.folder, lambda: check_cancelled(cancel_event),
+                                               self.model_id == SMALL_MODEL)
                 with self.lock:
                     self.stop_process()
                 self.start_process(cancel_event, projector)
-        return self._generate(payload, started, cancel_event, on_partial, on_stats)
 
     def _generate(self, payload, started, cancel_event, on_partial, on_stats):
         payload.update(stream=True, stream_options={'include_usage': True})

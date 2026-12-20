@@ -17,6 +17,25 @@ class LocalTranslator(engine.Translator):
 
 
 class EngineFeaturesTest(unittest.TestCase):
+    def test_sparse_screen_and_two_columns(self):
+        import numpy as np
+        from PIL import ImageDraw, ImageFont
+        image = Image.new('RGB', (1920, 1080))
+        ImageDraw.Draw(image).text((22, 1030), 'Find the hidden key', font=ImageFont.truetype('arial.ttf', 17))
+        self.assertEqual(engine.Recognizer()(image, 'auto'), 'Find the hidden key')
+        boxes = np.array([[[x, y], [x + 28, y + 10]] for y in (0, 20) for x in (0, 120)])
+        self.assertEqual(engine.reading_order(boxes), [0, 2, 1, 3])
+        self.assertEqual(engine.reading_order(boxes, True), [1, 3, 0, 2])
+
+    def test_auto_ocr_keeps_short_caption_in_reading_order(self):
+        from PIL import ImageDraw, ImageFont
+
+        image = Image.new('RGB', (460, 65), '#252634')
+        caption = 'Find the hidden key'
+        ImageDraw.Draw(image).text((12, 32), caption, font=ImageFont.truetype('arial.ttf', 23),
+                                   fill='white', anchor='lm')
+        self.assertEqual(engine.Recognizer()(image, 'auto'), caption)
+
     def test_ocr_details_include_uncertain_parts_and_separate_columns(self):
         import numpy as np
 

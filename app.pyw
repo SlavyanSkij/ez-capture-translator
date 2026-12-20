@@ -5,6 +5,7 @@ from hashlib import blake2b
 from http.client import HTTPException
 from pathlib import Path
 from queue import Empty, Queue
+import os
 import shutil
 import sys
 from threading import Event, Lock, Thread
@@ -22,7 +23,9 @@ if __name__ == '__main__' and portable_build(ROOT):
     try:
         # Acquire before importing modules that may need recovery.
         installation_lock = lock_installation(ROOT)
-        recover_patch(ROOT)
+        if recover_patch(ROOT):
+            installation_lock.close()
+            os.execv(sys.executable, [sys.executable, '-E', '-s', '-B', *sys.argv])
     except (OSError, RuntimeError, ValueError) as error:
         if '--tray' not in sys.argv[1:]:
             report_error(f'Не удалось открыть приложение.\n{error}')
@@ -30,15 +33,18 @@ if __name__ == '__main__' and portable_build(ROOT):
 
 from PIL import Image, ImageDraw, ImageGrab, ImageTk
 
+import autostart
 from app_tools import AppTools
+from performance import Performance
 from capture_popup import POPUP_OUTSIDE_CLICK, CapturePopup, OutsideClick, monitor_work_area
 from copy_shortcut import CopyShortcut, USER32 as COPY_USER32, VK_C
-from engine import load_image, protected_translation_items, Recognizer, TranslationCancelled, Translator
+from engine import load_image, protected_translation_items, Recognizer, TranslationCancelled
 from game_capture import RegionWatcher, client_bounds, foreground_window, relative_region, restore_region, window_profile
 from hotkeys import (ALT, CTRL, SHIFT, DEFAULT_HOTKEY, Hotkey, load_preferences,
                      load_source_language, read_settings, save_preferences, save_settings)
-from languages import AUTO, TRANSLATION_LANGUAGES, detect_language, resolve_target
-from model_download import MODEL_BYTES, download_model, find_model
+from languages import AUTO, TRANSLATION_LANGUAGES, resolve_direction, resolve_target
+from model_download import MODELS, SMALL_MODEL, download_model, find_model
+from model_manager import open_model_manager
 from release_notes import RELEASES, VERSION
 from tray import EXIT, NOTIFICATION_CLICK, OPEN, TrayIcon
 from tools_panel import ToolsPanel, parse_overlay
@@ -162,7 +168,7 @@ class Selection:
         self.complete(image, bounds)
 
 
-class ScreenTranslator(Desktop, AppTools):
+class ScreenTranslator(Desktop, Performance, AppTools):
     def __init__(self, window, settings_path=ROOT / 'settings.json', *, check_model=True, start_in_tray=False):
         if start_in_tray:
             window.withdraw()
@@ -177,8 +183,7 @@ class ScreenTranslator(Desktop, AppTools):
         self.cpu_threads = settings.get('cpu_threads')
         if type(self.cpu_threads) is not int or not 1 <= self.cpu_threads <= 128:
             self.cpu_threads = None
-        self.translator = Translator(ROOT, backend=self.backend_mode, gpu_layers=self.gpu_layers,
-                                     cpu_threads=self.cpu_threads)
+        self.init_resources(ROOT, settings)
         self.detailed_timing = settings.get('detailed_timing') is True
         self.ocr_mode = settings.get('ocr_mode', 'normal')
         if self.ocr_mode not in ('normal', 'contrast', 'invert', 'upscale', 'vision'):
@@ -220,12 +225,15 @@ class ScreenTranslator(Desktop, AppTools):
         self.overlay_keys = self.read_overlay_keys(settings.get('overlay_keys'))
         self.registered_overlay_keys = {}
         self.overlay_keys_window = None
-        self.needs_model = check_model and find_model(self.translator.folder) is None
+        self.needs_model = check_model and find_model(self.translator.folder, self.model_id) is None
+        self.model_cancel = Event()
         self.model_downloading = False
         self.recognizer = None
-        self.last_recognition = None
+        self.ocr_cache = OrderedDict()
         self.recognition_lock = Lock()
         self.messages = Queue()
+        self.partial_lock = Lock()
+        self.pending_partial = None
         self.busy = False
         self.capturing = False
         self.capture_job = None
@@ -321,6 +329,9 @@ class ScreenTranslator(Desktop, AppTools):
             self.register_startup_tray_icon()
         if self.needs_model:
             self.window.after_idle(self.start_model_download)
+        elif self.preload and check_model and not (start_in_tray and self.unload_tray):
+            self.warm_engine()
+        self.idle_job = window.after(3000, self.check_idle)
 
     def apply_theme(self):
         palette = self.palette = PALETTES[self.theme]
@@ -726,13 +737,19 @@ class ScreenTranslator(Desktop, AppTools):
         if self.update_download is not None:
             return
         self.close_release_notes()
-        if self.busy or self.capturing or self.model_downloading:
+        if self.resources_busy() or self.capturing:
             messagebox.showinfo(APP_NAME, 'Дождись завершения текущей задачи и попробуй снова.', parent=self.window)
             return
         version, package = self.available_update, self.update_package
+        size = package.size + sum(c.size for c in package.components)
+        names = ', '.join(['код', *(c.name for c in package.components)])
+        trust = ('Подпись издателя проверена.' if package.signed else
+                 'Подписи издателя нет. SHA-256 берётся с GitHub. Продолжай, только если доверяешь репозиторию.')
         if not messagebox.askyesno(
                 APP_NAME, f'Скачать и установить версию {version}?\n'
+                f'Состав — {names} ({size / 1e6:.2f} МБ).\n{trust}\n'
                 'После загрузки программа перезапустится. Настройки, история и модель сохранятся.',
+                default=messagebox.NO,
                 parent=self.window):
             return
         dialog = tk.Toplevel(self.window)
@@ -774,7 +791,7 @@ class ScreenTranslator(Desktop, AppTools):
             return False
         if stage is not None:
             try:
-                if self.busy or self.capturing or self.model_downloading:
+                if self.resources_busy() or self.capturing:
                     raise RuntimeError('Дождись завершения текущей задачи и попробуй снова.')
                 self.update_process = start_installer(ROOT, stage)
             except (OSError, RuntimeError) as failure:
@@ -945,13 +962,10 @@ class ScreenTranslator(Desktop, AppTools):
         self.cancel_auto_translation()
         original = self.source.get('1.0', 'end-1c')
         translated = self.output.get('1.0', 'end-1c')
-        source = self.source_language
-        if source == AUTO:
-            if self.last_translation and original.strip() == self.last_translation[0]:
-                source = self.last_translation[1]
-            else:
-                source = detect_language(original)
-        target = resolve_target(self.target_language, source, original)
+        detected = None
+        if self.last_translation and original.strip() == self.last_translation[0]:
+            detected = self.last_translation[1]
+        source, target = resolve_direction(self.source_language, self.target_language, original, detected)
         if source == AUTO:
             source = 'en' if target == 'ru' else 'ru'
         self.detected.configure(text='Язык оригинала')
@@ -1092,6 +1106,16 @@ class ScreenTranslator(Desktop, AppTools):
         copy = tk.BooleanVar(value=self.auto_copy)
         tabs.switch(general, text='Копировать результат из главного окна', variable=copy).pack(anchor='w')
         ttk.Label(general, style='Hint.TLabel', text='Заменяет содержимое буфера обмена.').pack(anchor='w', padx=(43, 0), pady=(2, 16))
+        try:
+            startup = autostart.enabled(ROOT)
+        except (OSError, ValueError) as error:
+            startup = None
+            feedback.set(f'Автозапуск недоступен. {error}')
+        start_tray = tk.BooleanVar(value=bool(startup))
+        switch = tabs.switch(extra, text='Запускать в трее при входе в Windows', variable=start_tray)
+        switch.pack(anchor='w', pady=(0, 6))
+        if startup is None:
+            switch.state(['disabled'])
         update_notifications = tk.BooleanVar(value=self.update_notifications)
         tabs.switch(extra, text='Уведомлять об обновлениях',
                         variable=update_notifications).pack(anchor='w', pady=(0, 6))
@@ -1105,6 +1129,9 @@ class ScreenTranslator(Desktop, AppTools):
         ttk.Button(frame, padding=(10, 4), width=0, text='Клавиши для игр…', command=lambda: self.edit_game_hotkeys(dialog)).pack(anchor='w', pady=8)
         ttk.Button(extra, padding=(10, 4), width=0, text='Дополнительно…',
                    command=lambda: self.open_advanced_settings(parent=dialog)).pack(anchor='w')
+
+        ttk.Button(extra, padding=(10, 4), width=0, text='Модели перевода…',
+                   command=lambda: open_model_manager(self, dialog)).pack(anchor='w', pady=(6, 0))
 
         def choose(shortcut):
             nonlocal candidate
@@ -1139,12 +1166,14 @@ class ScreenTranslator(Desktop, AppTools):
                                delay_ms=delays[delay.get()], text_size=int(font_size.get()), auto_copy=copy.get())
                 self.apply_preferences(candidate, chosen_theme, auto_translate.get(), update_notifications.get(),
                                        store_history=store_history.get(), desktop=options)
+                if startup is not None and start_tray.get() != startup:
+                    autostart.set_enabled(ROOT, start_tray.get())
                 self.load_desktop(options)
                 if self.auto_job is not None:
                     self.schedule_auto_translation()
                 for widget in (self.source, self.output):
                     widget.configure(font=('Segoe UI', self.text_size))
-            except ValueError as error:
+            except (OSError, ValueError) as error:
                 feedback.set(str(error))
             else:
                 dismiss()
@@ -1164,6 +1193,7 @@ class ScreenTranslator(Desktop, AppTools):
                 choose(DEFAULT_HOTKEY)
             else:
                 update_notifications.set(True)
+                start_tray.set(False)
 
         actions = ttk.Frame(shell)
         actions.pack(fill='x')
@@ -1278,6 +1308,13 @@ class ScreenTranslator(Desktop, AppTools):
             self.messages.put(('tray-restart', None))
         return USER32.CallWindowProcW(self.old_window_proc, handle, message, wparam, lparam)
 
+    def queue_partial(self, request, text):
+        # Only the newest snapshot can be displayed during a Tk event-loop tick.
+        with self.partial_lock:
+            if self.pending_partial is None:
+                self.messages.put(('partial', None))
+            self.pending_partial = (request, text)
+
     def poll(self):
         if self.pending_capture:
             self.pending_capture = False
@@ -1287,6 +1324,9 @@ class ScreenTranslator(Desktop, AppTools):
                 kind, value = self.messages.get_nowait()
             except Empty:
                 break
+            if (kind in ('status', 'source', 'ocr-uncertain') and self.cancel_event is not None
+                    and self.cancel_event.is_set()):
+                continue
             if kind == 'popup-outside-click':
                 if self.popup is not None and value == self.popup.handle and not self.popup.pinned:
                     self.close_popup()
@@ -1341,11 +1381,12 @@ class ScreenTranslator(Desktop, AppTools):
                     if self.popup is None:
                         self.show_translation_popup(self.watch_popup_bounds)
             elif kind == 'model-progress':
-                if value == MODEL_BYTES:
+                total = MODELS[self.model_id].size
+                if value == total:
                     self.status.set('Проверяю скачанную модель…')
                 else:
-                    percent = value * 100 // MODEL_BYTES
-                    self.status.set(f'Скачиваю модель · {percent}% · {value / 1e9:.2f} из 7,56 ГБ'.replace('.', ','))
+                    percent = value * 100 // total
+                    self.status.set(f'Скачиваю модель · {percent}% · {value / 1e9:.2f} из {total / 1e9:.2f} ГБ'.replace('.', ','))
             elif kind == 'model-ready':
                 self.needs_model = self.model_downloading = False
                 self.model_button.pack_forget()
@@ -1353,19 +1394,33 @@ class ScreenTranslator(Desktop, AppTools):
             elif kind == 'model-error':
                 self.model_downloading = False
                 self.model_button.configure(text='Повторить загрузку', state='normal')
-                self.status.set(f'Не удалось скачать модель. {value}')
+                self.status.set(f'Не удалось скачать модель. {value}' if value else 'Загрузка приостановлена.')
+            elif kind == 'warmed':
+                self.warming = False
+                self.last_use = monotonic()
+                if not self.busy:
+                    self.status.set(value or self.engine_state())
             elif kind == 'status':
                 self.status.set(value)
                 if self.popup is not None and self.active_watched_text is None:
                     self.popup.show(value)
             elif kind == 'partial':
+                with self.partial_lock:
+                    request, value = self.pending_partial
+                    self.pending_partial = None
+                if request is not self.cancel_event:
+                    continue
                 if self.busy and not self.alternative_request and self.cancel_event is not None and not self.cancel_event.is_set() and (
                     self.typed_request is None or self.editor_text() == self.typed_request
                 ):
                     self.update_stream(value)
+                    if self.first_render is None:
+                        self.first_render = monotonic() - self.request_started
                     if self.popup is not None:
                         self.popup.show(value)
             else:
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    kind = 'cancelled'
                 submitted_text, self.typed_request = self.typed_request, None
                 self.cancel_event = None
                 self.active_watched_text = None
@@ -1398,6 +1453,11 @@ class ScreenTranslator(Desktop, AppTools):
                     continue
                 if kind == 'translation':
                     value, code, target, original, timing, image, mode = value
+                    timing['total'] = monotonic() - self.request_started
+                    if self.first_render is not None:
+                        timing['first_token_seconds'] = self.first_render
+                    if timing.get('watched'):
+                        self.last_watched_text = ' '.join(original.split())
                     profile = timing.get('profile', '')
                     self.detected.configure(text=TARGET_OPTIONS.get(code, 'Язык оригинала')
                                             if self.source_language == AUTO else 'Язык оригинала')
@@ -1408,6 +1468,8 @@ class ScreenTranslator(Desktop, AppTools):
                     self.replace(self.output, value, readonly=True)
                     self.update_original_button()
                     warning = f' · Проверь: {", ".join(timing["missing"][:4])}' if timing.get('missing') else ''
+                    if value.endswith('\n…'):
+                        warning += ' · Перевод оборван по лимиту. Раздели текст.'
                     if mode == 'vision':
                         warning += ' · Прямой перевод изображения'
                     if timing.get('auto_ocr'):
@@ -1511,6 +1573,8 @@ class ScreenTranslator(Desktop, AppTools):
             return
         self.tray_maximized = self.window.state() == 'zoomed'
         self.window.withdraw()
+        if self.unload_tray:
+            self.release_resources()
 
     def restore_from_tray(self):
         if self.capturing:
@@ -1951,6 +2015,8 @@ class ScreenTranslator(Desktop, AppTools):
         if self.popup_hide_job is not None:
             self.window.after_cancel(self.popup_hide_job)
             self.popup_hide_job = None
+        self.request_started = monotonic() - capture_seconds
+        self.first_render = None
         cancel_event = self.cancel_event = Event()
         self.typed_request = text if typed else None
         self.alternative_request = alternative
@@ -1971,6 +2037,20 @@ class ScreenTranslator(Desktop, AppTools):
                daemon=True).start()
         return True
 
+    def activate_model(self, key):
+        if self.resources_busy() or self.capturing or self.update_download is not None:
+            raise ValueError('Дождись завершения текущей задачи.')
+        if key not in MODELS or find_model(self.engine_folder, key) is None:
+            raise ValueError('Модель не найдена.')
+        if self.ocr_mode == 'vision' and not vision_available(self.engine_folder, key == SMALL_MODEL):
+            raise ValueError('Для этой модели скачай её модуль изображений или переключись на OCR.')
+        save_settings(self.settings_path, {'model_id': key})
+        self.model_id = key
+        self.needs_model = False
+        self.model_button.pack_forget()
+        self.release_resources()
+        self.status.set(self.engine_state())
+
     def model_available(self):
         if not self.needs_model:
             return True
@@ -1979,11 +2059,16 @@ class ScreenTranslator(Desktop, AppTools):
         return False
 
     def start_model_download(self):
-        if not self.needs_model or self.model_downloading:
+        if not self.needs_model:
             return
+        if self.model_downloading:
+            self.model_cancel.set()
+            self.model_button.configure(text='Отменяю…', state='disabled')
+            return
+        self.model_cancel.clear()
         self.model_downloading = True
-        self.model_button.configure(text='Загрузка модели…', state='disabled')
-        self.status.set('Подключаюсь для загрузки модели · 7,56 ГБ')
+        self.model_button.configure(text='Отменить загрузку', state='normal')
+        self.status.set(f'Подключаюсь · {MODELS[self.model_id].title}')
         Thread(target=self.install_model, daemon=True).start()
 
     def install_model(self):
@@ -1992,16 +2077,18 @@ class ScreenTranslator(Desktop, AppTools):
         def progress(size):
             nonlocal last_update
             now = monotonic()
-            if now - last_update >= 0.3 or size == MODEL_BYTES:
+            if now - last_update >= 0.3 or size == MODELS[self.model_id].size:
                 self.messages.put(('model-progress', size))
                 last_update = now
 
         try:
-            result = download_model(self.translator.folder, progress, self.translator.closed)
-        except (OSError, RuntimeError, HTTPException) as error:
+            result = download_model(self.translator.folder, progress, self.model_cancel, model_id=self.model_id)
+        except (OSError, RuntimeError, HTTPException, ValueError) as error:
             self.messages.put(('model-error', str(error)))
             return
-        if result is not None and not self.translator.closed.is_set():
+        if result is None:
+            self.messages.put(('model-error', ''))
+        elif not self.translator.closed.is_set():
             self.messages.put(('model-ready', None))
 
     def stop_translation(self):
@@ -2020,6 +2107,8 @@ class ScreenTranslator(Desktop, AppTools):
             items.append('кэш')
         elif timing.get('first_token_seconds') is not None:
             items.append(f'первые слова за {timing["first_token_seconds"]:.2f} с')
+        if timing.get('tokens_per_second'):
+            items.append(f'{timing["tokens_per_second"]:.1f} токенов/с')
         if timing.get('ocr') is not None:
             items.append(f'OCR {timing["ocr"]:.2f} с')
         if timing.get('capture'):
@@ -2047,30 +2136,34 @@ class ScreenTranslator(Desktop, AppTools):
         rgb = image.convert('RGB') if image.mode != 'RGB' else image
         signature = (rgb.size, code, mode, blake2b(rgb.tobytes(), digest_size=16).digest())
         with self.recognition_lock:
-            if self.last_recognition is not None and signature == self.last_recognition[0]:
-                text, uncertain, _ = self.last_recognition[1]
+            if signature in self.ocr_cache:
+                self.ocr_cache.move_to_end(signature)
+                text, uncertain = self.ocr_cache[signature]
                 return text, uncertain, 0
             started = monotonic()
             if self.recognizer is None:
-                self.recognizer = Recognizer()
+                self.recognizer = Recognizer(threads=2 if self.profile in ('game', 'eco') else 4)
             result = self.recognizer.recognize_details(rgb, code, mode=mode)
             value = (result.text, result.uncertain, monotonic() - started)
-            self.last_recognition = (signature, value)
+            if len(result.text) <= 12000:
+                self.ocr_cache[signature] = value[:2]
+                if len(self.ocr_cache) > 16:
+                    self.ocr_cache.popitem(last=False)
             return value
 
     def translate_picture(self, image, code, target, profile, cancel_event, started, timing):
-        if not vision_available(self.translator.folder):
+        if not vision_available(self.translator.folder, self.model_id == SMALL_MODEL):
             raise RuntimeError('Модуль изображений не установлен. Выбери обычное распознавание в настройках.')
         target = resolve_target(target, code, '')
         self.messages.put(('status', 'Перевожу изображение напрямую…'))
         style = TRANSLATION_STYLES[profile.get('translation_style', self.translation_style)]
         rgb = image.convert('RGB') if image.mode != 'RGB' else image
-        key = ('vision', rgb.size, blake2b(rgb.tobytes(), digest_size=16).digest(), code, target, style)
+        key = ('vision', self.model_id, self.profile, rgb.size, blake2b(rgb.tobytes(), digest_size=16).digest(), code, target, style)
         result = self.memory_cache.get(key)
         if result is None:
             result = self.translator.translate_image(
                 rgb, code, target, style=style, cancel_event=cancel_event,
-                on_partial=lambda raw: self.messages.put(('partial', raw)), on_stats=timing.update)
+                on_partial=lambda raw: self.queue_partial(cancel_event, raw), on_stats=timing.update)
             if not cancel_event.is_set():
                 self.cache_result(key, result)
         else:
@@ -2082,10 +2175,10 @@ class ScreenTranslator(Desktop, AppTools):
         self.messages.put(('translation', (result, code, target, '', timing, image, 'vision')))
 
     def cache_result(self, key, result):
-        if result and len(result) <= 12000:
+        if result and len(result) <= 12000 and not result.endswith('\n…'):
             self.memory_cache[key] = result
             self.memory_cache.move_to_end(key)
-            if len(self.memory_cache) > 256:
+            if len(self.memory_cache) > 96:
                 self.memory_cache.popitem(last=False)
 
     def process(self, image, path, text, code, target, cancel_event, started, watched, alternative, profile, recognized,
@@ -2125,9 +2218,7 @@ class ScreenTranslator(Desktop, AppTools):
                 self.messages.put(('source', text))
                 if uncertain:
                     self.messages.put(('ocr-uncertain', uncertain))
-            if code == AUTO:
-                code = detect_language(text)
-            target = resolve_target(target, code, text)
+            code, target = resolve_direction(code, target, text)
             self.messages.put(('status', f'Перевожу…{self.translation_label(code, target)}'))
             try:
                 glossary = {entry.source.casefold(): entry for entry in self.workspace_data.glossary()}
@@ -2143,13 +2234,13 @@ class ScreenTranslator(Desktop, AppTools):
                          'и одним предложением на языке перевода поясни разницу в значении.')
             elif profile.get('keep_lines'):
                 style += ' Сохраняй каждый пункт меню или задания отдельной строкой.'
-            key = cache_key(text, code, target, model='Index-Translate-9B-Q6_K',
-                            profile=profile.get('name', ''), context=f'{style}\n{context}')
+            key = cache_key(text, code, target, model=self.model_id,
+                            profile=(self.profile, profile.get('name', '')), context=f'{style}\n{context}')
             result = self.memory_cache.get(key)
             if result is None:
                 result = self.translator.translate(
                     text, code, target, context=context, style=style, cancel_event=cancel_event,
-                    on_partial=lambda raw: self.messages.put(('partial', raw)),
+                    on_partial=lambda raw: self.queue_partial(cancel_event, raw),
                     on_stats=timing.update,
                 )
                 if not cancel_event.is_set():
@@ -2159,8 +2250,7 @@ class ScreenTranslator(Desktop, AppTools):
                 timing['cached'] = True
             if cancel_event.is_set():
                 raise TranslationCancelled()
-            if watched:
-                self.last_watched_text = ' '.join(text.split())
+            timing['watched'] = watched
             if alternative:
                 mode = 'alternative'
             else:
@@ -2177,6 +2267,7 @@ class ScreenTranslator(Desktop, AppTools):
     def set_busy(self, busy):
         if busy and self.language_menu is not None:
             self.language_menu.close()
+        self.last_use = monotonic()
         self.busy = busy
         self.update_original_button()
         for widget in (self.capture_button, self.file_button, self.translate_button, self.clear_button):
@@ -2220,11 +2311,13 @@ class ScreenTranslator(Desktop, AppTools):
             self.status.set(confirmation)
 
     def close(self):
+        self.model_cancel.set()
         if self.update_download is not None:
             self.update_download[2].set()
         self.stop_translation()
         self.stop_speech()
         self.cancel_auto_translation()
+        self.window.after_cancel(self.idle_job)
         self.window.after_cancel(self.poll_job)
         for job in (self.ocr_job, self.repeat_capture_job):
             if job is not None:
@@ -2265,6 +2358,8 @@ def main():
     start_in_tray = '--tray' in args
     first_run = not (ROOT / 'settings.json').exists()
     app = ScreenTranslator(window, start_in_tray=start_in_tray)
+    from app_update import confirm_startup
+    window.after_idle(confirm_startup, ROOT)
     if first_run and not args:
         window.after_idle(app.guide)
     if args and not start_in_tray:

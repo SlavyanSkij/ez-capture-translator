@@ -1,10 +1,29 @@
 import unittest
 
 from languages import (AUTO, TRANSLATION_LANGUAGES, detect_language, normalize_language,
-                       normalize_target_language, resolve_target)
+                       normalize_target_language, resolve_direction, resolve_target)
 
 
 class LanguageCoverageTests(unittest.TestCase):
+    def test_direction_for_each_input(self):
+        russian = 'Сегодня прекрасная погода и я хочу пойти гулять.'
+        self.assertEqual(resolve_direction(AUTO, 'ru', russian), ('ru', 'en'))
+        self.assertEqual(resolve_direction(AUTO, 'ru', 'Да')[1], 'en')
+        self.assertEqual(resolve_direction(AUTO, 'ru', 'Good morning, how are you today?')[1], 'ru')
+        self.assertEqual(resolve_direction(AUTO, 'ru', 'Україна')[1], 'ru')
+        self.assertEqual(resolve_direction(AUTO, 'fr', russian)[1], 'fr')
+        self.assertEqual(resolve_direction('uk', 'ru', russian), ('uk', 'ru'))
+        self.assertEqual(resolve_direction(AUTO, 'ru', russian, 'ru'), ('ru', 'en'))
+
+    def test_short_and_mixed_cyrillic_directions(self):
+        for text in ['Привет', 'Спасибо', 'Да', 'Привeт!', 'Cпасибо 42!', 'Как дела?', 'Привет, мир!', 'Благодаря тебе я победил.']:
+            self.assertEqual(resolve_direction(AUTO, 'ru', text), ('ru', 'en'), text)
+        for text in ['Дякую', 'Привіт', 'Дякую за допомогу', 'Дзякуй', 'Прывітанне, як справы?',
+                     'Невядомы тэкст', 'Здравейте', 'Сәлем', 'Хвала', 'Hello', 'Hi', '🙂 42!', 'Җ', 'Hello, world! Да']:
+            self.assertEqual(resolve_direction(AUTO, 'ru', text)[1], 'ru', text)
+        self.assertEqual(resolve_target(AUTO, AUTO, 'жжж'), 'ru')
+        self.assertEqual(resolve_direction('ru', 'de', 'Дякую'), ('ru', 'de'))
+
     def test_inventory(self):
         names, prompts = zip(*TRANSLATION_LANGUAGES.values())
         self.assertEqual(len(TRANSLATION_LANGUAGES), 150)

@@ -15,7 +15,8 @@ class UpdateCheckTest(unittest.TestCase):
     def test_latest_release_and_network_failure_are_distinct(self):
         with patch('update_check.urlopen', return_value=BytesIO(b'{"tag_name":"v0.30"}')):
             self.assertIsNone(check_for_update('0.31'))
-        with patch('update_check.urlopen', side_effect=OSError), self.assertRaises(RuntimeError):
+        with patch('update_check.urlopen', side_effect=OSError), patch(
+                'update_check.release_asset', side_effect=OSError), self.assertRaises(RuntimeError):
             check_for_update('0.31')
 
     def test_only_newer_stable_releases_are_offered(self):
@@ -55,15 +56,18 @@ class PatchTest(unittest.TestCase):
         data = BytesIO()
         with ZipFile(data, 'w') as archive:
             for name in REQUIRED | {'new_module.py'}:
-                archive.writestr(name, 'VERSION = "new"\n')
+                archive.writestr(name, 'RELEASES = [("1.0", "new")]\n' if name == 'release_notes.py'
+                                 else 'VERSION = "new"\n')
             if extra:
                 archive.writestr(extra, '')
         return data.getvalue()
 
     def prepare(self, data, digest, cancelled=None):
-        package = UpdatePackage('https://github.com/example.zip', len(data), digest)
+        package = UpdatePackage(f'https://github.com/{PROJECT}/releases/download/v1.0/{patch_name("1.0")}',
+                                len(data), digest)
         opener = Mock()
         opener.open.return_value = BytesIO(data)
+        (self.root / 'release_notes.py').write_text('RELEASES = [("0.30", "old")]')
         with patch('app_update.build_opener', return_value=opener):
             return prepare_patch(self.root, package, cancelled or Event(), Mock())
 
@@ -87,7 +91,7 @@ class PatchTest(unittest.TestCase):
         cancelled = Event()
         cancelled.set()
         self.assertIsNone(self.prepare(data, sha256(data).hexdigest(), cancelled))
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(list(self.root.iterdir()), [self.root / 'release_notes.py'])
 
     def test_rejects_non_application_paths(self):
         for index, name in enumerate(('../escape.py', 'translations.sqlite3', 'APP_UPDATE.py', 'nul.py')):

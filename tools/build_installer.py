@@ -9,6 +9,11 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+if __package__:
+    from .build_update import release_version
+else:
+    from build_update import release_version
+
 
 ROOT = Path(__file__).resolve().parents[1]
 ICON = 'EZ Capture Translator.ico'
@@ -32,8 +37,10 @@ def build_installer(archive, output, test_directory=None):
             for name in ['EZ Capture Translator.exe', 'app.pyw', 'python/pythonw.exe']:
                 package.getinfo(name)
             (stage / ICON).write_bytes(package.read(ICON))
+            version = release_version(package.read('release_notes.py'))
         (stage / 'Payload.cs').write_text(
             'static class Payload {'
+            f'public const string Version = "{version}";'
             f'public const long Size = {archive.stat().st_size}L;'
             f'public const string Hash = "{checksum}";'
             '}', encoding='ascii')

@@ -35,6 +35,51 @@ class LongTextTests(unittest.TestCase):
         self.assertEqual(len(stats), 1)
         self.assertGreaterEqual(stats[0]['seconds'], stats[0]['first_token_seconds'])
 
+    def test_adjacent_dialogue_and_missing_lines(self):
+        seen = []
+        class Echo(TestTranslator):
+            def _translate_part(self, part, *args, **kwargs):
+                seen.append((part, kwargs['context']))
+                return 'one' if '\n' in part else part
+        self.assertEqual(Echo('.').translate('one\ntwo'), 'one\ntwo')
+        self.assertEqual(seen[0][0], 'one\ntwo')
+        self.assertTrue(engine.intact('Help https://x.org', 'См. https://x.org.'))
+        self.assertFalse(engine.intact('Use {item}', 'Используй {вещь}'))
+        self.assertEqual(TestTranslator('.').translate('Use {thing} $item %s'), 'USE {thing} $item %s')
+
+    def test_large_lists_and_standalone_literals(self):
+        for literal in ('{item}', '$item', '%USERPROFILE%', 'https://test.example/help', '\x60code\x60'):
+            self.assertEqual(list(engine.document_parts(literal)), [(False, literal)])
+        items = '\n'.join(f'{i}. Open the gate before dawn.' for i in range(120))
+        parts = list(engine.document_parts(items))
+        self.assertEqual(''.join(p for _, p in parts), items)
+        self.assertLessEqual(sum(translate for translate, _ in parts), 3)
+        link = 'https://example.org/' + 'a' * 2200
+        text = 'Read this. ' * 171 + link + ' More text.'
+        parts = list(engine.document_parts(text))
+        self.assertEqual(''.join(p for _, p in parts), text)
+        self.assertIn((False, link), parts)
+
+    def test_named_variable_and_list_fallback(self):
+        class Fixture(TestTranslator):
+            def _translate_part(self, part, *args, **kwargs):
+                if '\n' in part:
+                    return 'incomplete'
+                return part.replace('Equip {weapon}', 'Экипируйте {оружие}')
+        text = '1. Equip {weapon}.\r\n2. Next.'
+        self.assertEqual(Fixture('.').translate(text), '1. Экипируйте {weapon}.\r\n2. Next.')
+        self.assertEqual(engine.restore_name('{a} {b}', '{x} {y}'), '{x} {y}')
+
+    def test_truncation_and_context(self):
+        contexts = []
+        class Limited(TestTranslator):
+            def _translate_part(self, part, *args, **kwargs):
+                contexts.append(kwargs['context'])
+                return 'short\n…' if len(part) > 400 else part
+        text = 'Sentence one. ' * 188
+        self.assertEqual(Limited('.').translate(text), text)
+        self.assertTrue(any('Sentence' in ctx for ctx in contexts))
+
     def test_cancellation_and_limit(self):
         event = threading.Event()
         with self.assertRaises(engine.TranslationCancelled):
